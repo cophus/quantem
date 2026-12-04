@@ -133,6 +133,21 @@ class PhaseMap(AutoSerialize):
         self.diffracted_intensity: torch.Tensor | None = None
         self.num_diffracted: torch.Tensor | None = None
 
+    def _post_load(self) -> None:
+        """Fill in the attributes a file saved by an older version lacks.
+
+        Loading bypasses __init__, so an attribute added after the file was
+        written (crystal_cost, explained and crystal_explained, for one)
+        would be missing, and the first method that reads it would fail.
+        Each missing attribute takes its value from an unfitted PhaseMap:
+        None for the fit results, {} for the metadata.
+        """
+        fresh = PhaseMap([], _token=PhaseMap._token)
+        fresh.metadata = {}
+        for name, value in vars(fresh).items():
+            if not hasattr(self, name):
+                setattr(self, name, value)
+
     @classmethod
     def from_orientation_maps(cls, orientation_maps: list[OrientationMap]) -> "PhaseMap":
         """Create from OrientationMaps that share the same peaks.

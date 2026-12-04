@@ -243,6 +243,21 @@ def test_loaded_crystal_map_shares_orientation_maps(tmp_path):
     assert cm2.phases.orientation_maps[0] is cm2.orientation_maps[0]
     assert cm2.phases.orientation_maps[0].crystal is cm2[0].crystal
 
+    # a file from before the per-crystal fit results existed loads with them
+    # unset, and a dynamical update still applies
+    for name in ("crystal_cost", "explained", "crystal_explained"):
+        delattr(cm.phases, name)
+    cm.save(tmp_path / "old.zip", mode="o")
+    old = load(tmp_path / "old.zip")
+    assert old.phases.crystal_cost is None and old.phases.explained is None
+    assert old.phases.crystal_explained is None
+    cost = torch.full((2, 3, len(old.phases.candidates)), torch.nan, dtype=torch.float64)
+    cost[0, 0] = 0.1
+    old.phases.apply_dynamical(
+        {"cost": cost, "phase_index": torch.zeros((2, 3), dtype=torch.long)}
+    )
+    assert np.isclose(float(old.phases.crystal_cost[0, 0, 0]), 0.1)
+
 
 def test_plot_calibration_shows_every_crystal():
     import matplotlib

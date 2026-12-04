@@ -116,6 +116,54 @@ def test_zero_tilt_matches_dynamical_pattern():
     # same beams (000 first in CBED) and identical intensities
     assert hkl.shape[0] == ref["hkl"].shape[0] + 1
     assert torch.allclose(inten[0, 0, 1:], ref["intensity"][0], rtol=1e-10, atol=1e-12)
+    # a vanishing precession angle goes through the illumination average and
+    # gives the single-direction pattern back, beam for beam
+    avg = bloch.dynamical_pattern(
+        si, q, t, energy_ev=200e3, sg_max=0.08, k_max=1.3, precession_deg=1e-7
+    )
+    assert torch.equal(avg["hkl"], ref["hkl"])
+    for key in ("qx", "qy", "s_g", "intensity", "intensity_000"):
+        assert torch.allclose(avg[key], ref[key], rtol=1e-8, atol=1e-12), key
+
+
+def test_dynamical_pattern_precession_average():
+    """The precession-averaged pattern is the mean of single-direction
+    patterns over the ring, summed by hkl, here made by hand by rotating the
+    crystal on the precession cone (paraxially the same as tilting the beam)."""
+    from quantem.core.utils.rotations import qmult, qrotate, quat_from_axis_angle
+
+    si = _si(absorptive=True)
+    q = _zone_110()
+    t = torch.tensor([300.0, 600.0])
+    kw = dict(energy_ev=200e3, sg_max=0.06, k_max=1.0)
+    n, prec = 16, 0.4
+    avg = bloch.dynamical_pattern(si, q, t, precession_deg=prec, n_precession=n, **kw)
+    inten = avg["intensity"]
+    assert torch.isfinite(inten).all() and float(inten.min()) >= 0
+    assert float((inten.sum(dim=1) + avg["intensity_000"]).max()) <= 1.0
+    # one row per reflection, at that reflection's position
+    keys = [tuple(h) for h in avg["hkl"].tolist()]
+    assert len(set(keys)) == len(keys)
+    g = qrotate(q, avg["hkl"].to(torch.float64) @ si.lat_recip)
+    assert torch.allclose(torch.stack([avg["qx"], avg["qy"]], dim=1), g[:, :2])
+
+    by_hand: dict = {}
+    for phi in 2 * np.pi * np.arange(n) / n:
+        # a beam tilt along (cos phi, sin phi) is a crystal tilt about (-sin phi, cos phi)
+        axis = torch.tensor([-np.sin(phi), np.cos(phi), 0.0], dtype=torch.float64)
+        angle = torch.tensor(np.deg2rad(prec), dtype=torch.float64)
+        p = bloch.dynamical_pattern(si, qmult(quat_from_axis_angle(axis, angle), q), t, **kw)
+        for h, i in zip(p["hkl"].tolist(), p["intensity"].T):
+            by_hand[tuple(h)] = by_hand.get(tuple(h), 0.0) + i / n
+    ref = torch.stack([by_hand.get(k, torch.zeros(t.shape[0])) for k in keys], dim=1)
+    strong = inten.amax(dim=0) > 1e-3
+    assert int(strong.sum()) >= 6
+    assert torch.allclose(inten[:, strong], ref[:, strong], rtol=5e-3, atol=1e-6)
+    # the average differs from the untilted pattern it was built around
+    flat = bloch.dynamical_pattern(si, q, t, **kw)
+    flat_by_key = dict(zip(map(tuple, flat["hkl"].tolist()), flat["intensity"].T))
+    untilted = torch.stack([flat_by_key.get(k, torch.zeros(t.shape[0])) for k in keys], dim=1)
+    assert float((inten[:, strong] - untilted[:, strong]).abs().max()) > 1e-2
 
 
 def test_unitarity_without_absorption():

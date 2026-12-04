@@ -4,8 +4,9 @@ Simulation and refinement with the Bloch wave formulation of De Graef
 (2003), ch. 5. The module has five families of functions:
 
 - Spot patterns: dynamical_pattern() gives the Bloch intensities of one
-  orientation at every thickness; refine_thickness() refits thickness and
-  phase of a fitted PhaseMap with them.
+  orientation at every thickness, for one incident direction or averaged
+  over precession, convergence or MAPED tilts; refine_thickness() refits
+  thickness and phase of a fitted PhaseMap with them.
 - Convergent beam patterns: calculate_cbed() and calculate_cbed_library()
   (disk patterns), calculate_lacbed() (one reflection's rocking surface)
   and calculate_kossel() (wide-angle Kossel patterns).
@@ -300,11 +301,24 @@ def dynamical_pattern(
     energy_ev: float = 300e3,
     sg_max: float = 0.1,
     k_max: float | None = None,
+    precession_deg: float = 0.0,
+    n_precession: int = 32,
+    semiconv_mrad: float = 0.0,
+    n_disk_radial: int = 4,
+    n_disk_azimuthal: int = 16,
+    maped_tilts_deg=None,
 ) -> dict[str, torch.Tensor]:
     """Bloch-wave diffraction intensities for one orientation, all thicknesses.
 
     The beams are the reflections with |s_g| < sg_max (and |g| <= k_max);
     one eigendecomposition gives the intensities at every thickness.
+
+    With a precession ring, a convergence disk or a MAPED tilt list the
+    pattern is the weighted average over those incident directions
+    (illumination_nodes()), computed as in refine_dynamical(): one
+    eigendecomposition per direction, all of them sharing one beam list,
+    the reflections within the cutoff for any of the directions. The spots
+    stay at their untilted positions, as in a descanned pattern.
 
     Parameters
     ----------
@@ -324,14 +338,26 @@ def dynamical_pattern(
     k_max : float | None
         Largest |g| (1/Angstroms) of an included beam; None keeps every
         reflection within sg_max.
+    precession_deg : float, default=0.0
+        Precession semi-angle in degrees; 0 for none.
+    n_precession : int, default=32
+        Azimuthal samples on the precession ring.
+    semiconv_mrad : float, default=0.0
+        Convergence semiangle in mrad; 0 for a parallel beam.
+    n_disk_radial, n_disk_azimuthal : int, default=4, 16
+        Gauss-Legendre radii and azimuths of the convergence disk.
+    maped_tilts_deg : array-like | None
+        Explicit (M, 2) beam tilt list (degrees) for MAPED, equally
+        weighted, overriding precession.
 
     Returns
     -------
     dict
         'qx', 'qy' (N,) lab-frame positions (1/Angstroms), 'hkl' (N, 3),
-        's_g' (N,) excitation errors, 'intensity' (T, N) diffracted
-        intensities per thickness, 'intensity_000' (T,) the direct beam,
-        'thicknesses' (T,) in Angstroms.
+        's_g' (N,) excitation errors of the untilted beam, 'intensity'
+        (T, N) diffracted intensities per thickness, 'intensity_000' (T,)
+        the direct beam, 'thicknesses' (T,) in Angstroms. Row i of 'hkl'
+        labels column i of 'intensity'.
     """
     if crystal.g_vec is None:
         raise RuntimeError("Run crystal.calculate_structure_factors() first.")
@@ -340,6 +366,31 @@ def dynamical_pattern(
     gamma_rel = relativistic_gamma(energy_ev)
 
     t = torch.atleast_1d(torch.as_tensor(thicknesses_A, dtype=torch.float64))
+
+    if precession_deg > 0 or semiconv_mrad > 0 or maped_tilts_deg is not None:
+        nodes, weights = illumination_nodes(
+            energy_ev,
+            precession_deg,
+            n_precession,
+            semiconv_mrad,
+            n_disk_radial,
+            n_disk_azimuthal,
+            maped_tilts_deg=maped_tilts_deg,
+        )
+        inten, _, hkl_beams = _averaged_intensities(
+            crystal, orientation, nodes, weights, t, energy_ev, sg_max, k_max
+        )
+        g_lab = qrotate(orientation, hkl_beams[1:].to(torch.float64) @ crystal.lat_recip)
+        gz, g2 = g_lab[:, 2], (g_lab**2).sum(dim=1)
+        return {
+            "qx": g_lab[:, 0],
+            "qy": g_lab[:, 1],
+            "hkl": hkl_beams[1:],
+            "s_g": (2 * gz - lam * g2) / (2 - 2 * lam * gz),
+            "intensity": inten[0, :, 1:],
+            "intensity_000": inten[0, :, 0],
+            "thicknesses": t,
+        }
 
     # beam selection in the lab frame, from every lattice point that can
     # carry dynamical intensity
@@ -2511,6 +2562,78 @@ def illumination_nodes(
     return tilts, weights
 
 
+def _averaged_intensities(
+    crystal: Crystal,
+    orientation: torch.Tensor,
+    nodes: torch.Tensor,
+    weights: torch.Tensor,
+    thicknesses_A: torch.Tensor,
+    energy_ev: float,
+    sg_max: float,
+    k_max: float | None,
+    trial_tilts: torch.Tensor | None = None,
+    fast_absorption: bool = False,
+    deform: torch.Tensor | None = None,
+    beams: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bloch intensities averaged over an illumination tilt set.
+
+    Every trial crystal tilt is illuminated by all the nodes (precession
+    ring, convergence disk or MAPED tilts, from illumination_nodes()), and
+    the intensities are the weighted sum over the nodes. A crystal tilt
+    (wx, wy) about the in-plane axes shifts s_g by wx g_y - wy g_x; the
+    same excitation errors come from a beam tilt k0 (wy, -wx) in the
+    fixed-normal Bloch geometry, so every trial is a full re-solve of the
+    Bloch problem with the coupling matrix shared.
+
+    Parameters
+    ----------
+    nodes, weights : torch.Tensor
+        (Mr, 2) in-plane incident wavevectors (1/Angstroms) and (Mr,)
+        weights summing to one.
+    trial_tilts : torch.Tensor | None
+        (M, 2) crystal tilts about the lab x and y axes (radians); None for
+        the untilted crystal alone (M = 1).
+    fast_absorption : bool, default=False
+        First-order absorption; see _bloch_solve.
+    deform, beams
+        As for _cbed_amplitudes(); with beams None the beam list covers
+        every incident direction.
+
+    Returns
+    -------
+    intensities : torch.Tensor
+        (M, T, nb) node-averaged intensities, direct (000) beam first.
+    g_xy : torch.Tensor
+        (nb, 2) in-plane reciprocal vectors of the beams (000 first).
+    hkl_beams : torch.Tensor
+        (nb, 3) Miller indices of the beams.
+    """
+    if trial_tilts is None:
+        trial = torch.zeros((1, 2), dtype=torch.float64)
+    else:
+        k0 = 1.0 / electron_wavelength_angstrom(energy_ev)
+        trial = k0 * torch.stack([trial_tilts[:, 1], -trial_tilts[:, 0]], dim=1)
+    Mt, Mr = trial.shape[0], nodes.shape[0]
+    tilts = (trial[:, None, :] + nodes[None, :, :]).reshape(-1, 2)
+    inten, g_xy, hkl_beams = _cbed_amplitudes(
+        crystal,
+        orientation,
+        tilts,
+        thicknesses_A,
+        energy_ev,
+        sg_max,
+        k_max,
+        tilt_batch=max(64, Mr * 8),
+        progress_bar=False,
+        fast_absorption=fast_absorption,
+        deform=deform,
+        beams=beams,
+    )
+    inten = inten.reshape(Mt, Mr, inten.shape[1], -1)
+    return (inten * weights[None, :, None, None]).sum(dim=1), g_xy, hkl_beams
+
+
 def _dynamical_cost(inten, sq, qxy, im, delta, power: float, min_sim_rel: float = 0.0):
     """Intensity cost (M, T) of simulated raw intensities (M, T, N) at
     positions sq (N, 2) against measured peaks (P, 2) with intensities im
@@ -2901,7 +3024,6 @@ def refine_dynamical(
         n_disk_azimuthal,
         maped_tilts_deg=maped_tilts_deg,
     )  # (Mr, 2), (Mr,)
-    Mr = ring.shape[0]
     alpha_ill = float(torch.linalg.norm(ring, dim=1).max()) / k0
     ring_s, w_ring_s = illumination_nodes(
         energy_ev,
@@ -2912,7 +3034,6 @@ def refine_dynamical(
         n_disk_azimuthal,
         maped_tilts_deg=maped_tilts_deg,
     )
-    Mr_s = ring_s.shape[0]
 
     def stage_grid(center, half, step):
         n = int(round(2 * half / step)) + 1
@@ -2990,21 +3111,19 @@ def refine_dynamical(
 
         def exact_cost(q):
             # full illumination and exact absorption at one orientation
-            inten, g_xy, _ = _cbed_amplitudes(
+            inten, g_xy, _ = _averaged_intensities(
                 crystal,
                 q,
                 ring,
+                w_ring,
                 t_grid,
                 energy_ev,
                 sg_max,
                 k_max,
-                tilt_batch=max(64, Mr * 8),
-                progress_bar=False,
                 fast_absorption=False,
                 deform=deform3,
                 beams=beam_list,
             )
-            inten = (inten * w_ring[:, None, None]).sum(dim=0, keepdim=True)
             cost, _, _, _ = _dynamical_cost(
                 inten[:, :, 1:], g_xy[1:], qxy, im, delta, power_intensity, min_sim_intensity_rel
             )
@@ -3021,31 +3140,24 @@ def refine_dynamical(
             half = np.deg2rad(half)
             step = np.deg2rad(step)
             w_grid, n, tg = stage_grid(center, half, step)
-            Mt = w_grid.shape[0]
             last = i_stage == n_stages - 1
-            nodes, w_nodes, M_nodes = (ring, w_ring, Mr) if last else (ring_s, w_ring_s, Mr_s)
-            # crystal tilt (wx, wy) about the in-plane axes shifts s_g by
-            # wx g_y - wy g_x; the same excitation errors come from a beam
-            # tilt k0 (wy, -wx) in the fixed-normal Bloch geometry, so every
-            # trial orientation is a full re-solve of the Bloch problem
-            # with the coupling matrix shared
-            trial = k0 * torch.stack([w_grid[:, 1], -w_grid[:, 0]], dim=1)
-            tilts = (trial[:, None, :] + nodes[None, :, :]).reshape(-1, 2)
-            inten, g_xy, _ = _cbed_amplitudes(
+            nodes, w_nodes = (ring, w_ring) if last else (ring_s, w_ring_s)
+            # every trial orientation is a crystal tilt of q0, solved as the
+            # equivalent beam tilt with the coupling matrix shared
+            inten, g_xy, _ = _averaged_intensities(
                 crystal,
                 q0,
-                tilts,
+                nodes,
+                w_nodes,
                 t_grid,
                 energy_ev,
                 sg_max,
                 k_max,
-                tilt_batch=max(64, M_nodes * 8),
-                progress_bar=False,
+                trial_tilts=w_grid,
                 fast_absorption=fast_absorption,
                 deform=deform3,
                 beams=beam_list,
             )
-            inten = (inten.reshape(Mt, M_nodes, T, -1) * w_nodes[None, :, None, None]).sum(dim=1)
             sq = g_xy[1:]
             if sq.shape[0] == 0:
                 break
@@ -3768,34 +3880,25 @@ def render_pattern_image(
         (M, T, nb) illumination-averaged intensities.
     """
     t_grid = torch.atleast_1d(torch.as_tensor(thicknesses_A, dtype=torch.float64))
-    lam = electron_wavelength_angstrom(energy_ev)
-    k0 = 1.0 / lam
     ring = torch.zeros((1, 2), dtype=torch.float64) if tilts is None else tilts
     Mr = ring.shape[0]
     w_ring = (
         torch.full((Mr,), 1.0 / Mr, dtype=torch.float64) if tilt_weights is None else tilt_weights
     )
-    if trial_tilts is None:
-        trial = torch.zeros((1, 2), dtype=torch.float64)
-    else:
-        trial = k0 * torch.stack([trial_tilts[:, 1], -trial_tilts[:, 0]], dim=1)
-    Mt = trial.shape[0]
-    all_tilts = (trial[:, None, :] + ring[None, :, :]).reshape(-1, 2)
-    inten, g_xy, _ = _cbed_amplitudes(
+    inten, g_xy, _ = _averaged_intensities(
         crystal,
         orientation,
-        all_tilts,
+        ring,
+        w_ring,
         t_grid,
         energy_ev,
         sg_max,
         k_max,
-        tilt_batch=max(64, Mr * 8),
-        progress_bar=False,
+        trial_tilts=trial_tilts,
         fast_absorption=fast_absorption,
         deform=deform,
         beams=beams,
     )
-    inten = (inten.reshape(Mt, Mr, t_grid.shape[0], -1) * w_ring[None, :, None, None]).sum(dim=1)
     centers = _q_to_pixels(g_xy, origin_rc, pixel_size, rotation_ccw_deg, ellipse, transpose)
     images = render_disks(centers, inten, shape, disk_radius_px, edge_px)
     return images, centers, inten
